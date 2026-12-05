@@ -52,6 +52,10 @@ counts the same, not every essay; 10 of the 73 train readers wrote 61% of the es
 ``--weight reader`` uses those weights in the training loss, the ridge controls and the
 epoch selection too.
 
+``--persona`` picks the reader scores Z (default Big Five). With IRI scores (``iri``,
+``iri_pd``, ``big5+iri_pd``, …) the same five Big Five vectors are steered, but α becomes a
+matrix A [k, 5]: c = b + Z·A; the offset controls then use the same scores.
+
     python -m steering.persona_mix --model-path ~/wassa_Luka/models/Llama-3.1-8B-Instruct --key 10
     python -m steering.persona_mix --model-path ... --key 10 --protocol cv --variants offset,person,both,offset_both
 """
@@ -81,6 +85,12 @@ from .steered import SteeredLlama
 TRAIT_COLS = ['personality_openess', 'personality_conscientiousness', 'personality_extraversion',
               'personality_agreeableness', 'personality_stability']
 PER_FILES = {'train': 'track4_train.csv', 'test': 'test/test_data_with_labels/goldstandard_PER.csv'}
+IRI_COLS = ['iri_empathatic_concern', 'iri_personal_distress', 'iri_perspective_taking', 'iri_fantasy']
+# which reader scores Z holds (--persona). big5: one α per trait, Z_i drives vector V_i.
+# Anything else has no one-to-one trait -> vector map: α is a learned matrix A [k, 5] and
+# c = b + Z·A, still steering along the same five Big Five vectors.
+PERSONAS = {'big5': TRAIT_COLS, 'iri': IRI_COLS, 'iri_pd': ['iri_personal_distress'],
+            'big5+iri_pd': TRAIT_COLS + ['iri_personal_distress'], 'big5+iri': TRAIT_COLS + IRI_COLS}
 # (b, α, trained output offset, form of the person term: lin α·Z | tanh α·s·tanh(Z/s) | gate g(Z)·α·Z)
 VARIANTS = {'shared': (True, False, False, 'lin'), 'person': (False, True, False, 'lin'),
             'both': (True, True, False, 'lin'), 'offset': (False, False, True, 'lin'),
@@ -99,13 +109,13 @@ def person_id(split: str, p) -> str:
     return f'{split}:{str(p).lstrip("p").lstrip("0") or "0"}'
 
 
-def load_z(raw_dir: Path, train_persons) -> tuple[pd.DataFrame, pd.Series]:
-    """Big Five per person, centred on the mean of the train readers."""
+def load_z(raw_dir: Path, train_persons, cols=TRAIT_COLS) -> tuple[pd.DataFrame, pd.Series]:
+    """Reader scores (Big Five by default) per person, centred on the mean of the train readers."""
     frames = []
     for split, f in PER_FILES.items():
         df = pd.read_csv(raw_dir / f)
         df.index = [person_id(split, p) for p in df.person_id]
-        frames.append(df[TRAIT_COLS].astype(float))
+        frames.append(df[cols].astype(float))
     Z = pd.concat(frames)
     Z = Z[~Z.index.duplicated()]
     mean = Z.loc[Z.index.intersection(list(train_persons))].mean()
@@ -149,9 +159,11 @@ def metrics(df: pd.DataFrame, pred: np.ndarray, groups=None) -> dict:
 
 
 def quad(Z: np.ndarray) -> np.ndarray:
-    """Z, Z² and the pairwise products: [n, 5] -> [n, 20]."""
-    cross = [Z[:, i] * Z[:, j] for i in range(5) for j in range(i + 1, 5)]
-    return np.c_[Z, Z ** 2, np.stack(cross, 1)]
+    """Z, Z² and the pairwise products: [n, k] -> [n, 2k + k(k-1)/2] (5 -> 20)."""
+    k = Z.shape[1]
+    cross = [Z[:, i] * Z[:, j] for i in range(k) for j in range(i + 1, k)]
+    parts = [Z, Z ** 2] + ([np.stack(cross, 1)] if cross else [])
+    return np.concatenate(parts, 1)
 
 
 def ridge_fit(X, y, lam=1.0, w=None):
@@ -193,15 +205,17 @@ class Mixer:
 
 
 class Params:
-    def __init__(self, name, dev, z_sd=None):
+    def __init__(self, name, dev, k=5, z_sd=None, diag=True):
+        """``k``: reader scores per person; ``diag``: α is one weight per trait (Big Five,
+        k = 5), else a matrix [k, 5] from the scores to the five vectors."""
         self.use_b, self.use_a, self.use_w, self.form = VARIANTS[name]
         self.b = torch.zeros(5, device=dev, requires_grad=self.use_b)
-        self.a = torch.zeros(5, device=dev, requires_grad=self.use_a)
-        self.w = torch.zeros(6, 2, device=dev, requires_grad=self.use_w)  # [1, Z] -> offset
+        self.a = torch.zeros(*((5,) if diag else (k, 5)), device=dev, requires_grad=self.use_a)
+        self.w = torch.zeros(k + 1, 2, device=dev, requires_grad=self.use_w)  # [1, Z] -> offset
         gate = self.form == 'gate'  # g = sigmoid(u0 + Z U) starts at 0.5 for everyone
-        self.U = torch.zeros(5, 5, device=dev, requires_grad=gate)
-        self.u0 = torch.zeros(5, device=dev, requires_grad=gate)
-        self.z_sd = z_sd  # [5] tensor, tanh scale
+        self.U = torch.zeros(k, k, device=dev, requires_grad=gate)
+        self.u0 = torch.zeros(k, device=dev, requires_grad=gate)
+        self.z_sd = z_sd  # [k] tensor, tanh scale
         self.w0 = None  # fixed offset (ON_RIDGE variants), not trained
 
     def trained(self):
@@ -209,8 +223,13 @@ class Params:
         return [p for p, u in ((self.b, self.use_b), (self.a, self.use_a), (self.w, self.use_w),
                                (self.U, g), (self.u0, g)) if u]
 
+    def personal(self, Z: torch.Tensor) -> torch.Tensor:
+        """[n, k] -> [n, 5]: the reader's part of the coefficients (α·term or term·A)."""
+        t = self.person_term(Z)
+        return self.a * t if self.a.dim() == 1 else t @ self.a
+
     def person_term(self, Z: torch.Tensor) -> torch.Tensor:
-        """[n, 5] -> what α multiplies."""
+        """[n, k] -> what α multiplies."""
         if self.form == 'tanh':
             return self.z_sd * torch.tanh(Z / self.z_sd)
         if self.form == 'gate':
@@ -236,10 +255,10 @@ class Params:
 
 
 def forward(mixer: Mixer, art: str, Z: torch.Tensor, P: Params) -> torch.Tensor:
-    """[n, 5] reader traits -> [n, 2] predictions for the readers of ``art``."""
+    """[n, k] reader scores -> [n, 2] predictions for the readers of ``art``."""
     n = len(Z)
     if P.use_a:
-        p = mixer.steer(art, P.a * P.person_term(Z) + (P.b if P.use_b else 0))
+        p = mixer.steer(art, P.personal(Z) + (P.b if P.use_b else 0))
     elif P.use_b:  # every reader gets the same steering: run the article once
         p = mixer.steer(art, P.b[None]).expand(n, -1)
     else:
@@ -265,7 +284,7 @@ def train(name, mixer, groups, y_sd, args, log, val=None, w0=None, z_sd=None):
     ridge offset, used by the ON_RIDGE variants; ``z_sd``: the tanh scale. Each essay's squared
     error is multiplied by its weight in ``groups`` (all 1, or ``reader_weights``)."""
     sel = 'r_rw_avg' if args.weight == 'reader' else 'r_avg'
-    P = Params(name, mixer.llm.device, z_sd)
+    P = Params(name, mixer.llm.device, len(z_sd), z_sd, diag=args.persona == 'big5')
     if name in ON_RIDGE:
         P.w0 = torch.tensor(w0, dtype=torch.float32, device=mixer.llm.device)
     opt = torch.optim.Adam(P.trained(), lr=args.lr)
@@ -301,7 +320,7 @@ def train(name, mixer, groups, y_sd, args, log, val=None, w0=None, z_sd=None):
 def controls(mixer, groups_tr, tr, Zdf, lam, w=None):
     """Fixed controls fit on ``tr``: ({name: fn(groups, df) -> pred}, ridge offset W [6, 2]).
     ``w``: essay weights for the ridge fits (``reader_weights``), None = unweighted."""
-    zero = Params('offset', mixer.llm.device)  # w = 0: the unsteered baseline
+    zero = Params('offset', mixer.llm.device, Zdf.shape[1])  # w = 0: the unsteered baseline
     base = lambda g, df: predict(mixer, g, df, zero)
     Zof = lambda df: Zdf.reindex(df.person).fillna(0.0).to_numpy()
     res_tr = tr[LABELS].to_numpy(float) - base(groups_tr, tr)
@@ -343,6 +362,8 @@ def main():
     ap.add_argument('--max-train-articles', type=int, default=0, help='smoke test: use only this many')
     ap.add_argument('--weight', default='essay', choices=['essay', 'reader'],
                     help='loss / ridge controls / epoch selection: every essay or every reader counts the same')
+    ap.add_argument('--persona', default='big5', choices=list(PERSONAS),
+                    help='reader scores that set the coefficients (and the offset controls)')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--out', default='steering/results/persona_mix')
     args = ap.parse_args()
@@ -357,13 +378,15 @@ def main():
     if args.max_train_articles:
         keep = sorted(train_all.article_key.unique())[:args.max_train_articles]
         tr, train_all = tr[tr.article_key.isin(keep)], train_all[train_all.article_key.isin(keep)]
-    Zdf, z_mean = load_z(Path(cfg['data']['raw_dir']), train_all.person.unique())
+    z_cols = PERSONAS[args.persona]
+    Zdf, z_mean = load_z(Path(cfg['data']['raw_dir']), train_all.person.unique(), z_cols)
     z_sd_np = Zdf.loc[Zdf.index.intersection(list(train_all.person.unique()))].std().to_numpy()
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     rw = args.weight == 'reader'
-    stem = out_dir / f'{args.protocol}_key{args.key}{"_rw" if rw else ""}_{time.strftime("%Y%m%d-%H%M%S")}'
+    tag = ('' if args.persona == 'big5' else f'_{args.persona}') + ('_rw' if rw else '')
+    stem = out_dir / f'{args.protocol}_key{args.key}{tag}_{time.strftime("%Y%m%d-%H%M%S")}'
     wts = lambda df: reader_weights(df) if rw else None  # for the ridge controls
     log_lines = []
 
@@ -413,7 +436,7 @@ def main():
             g[art] = (Zt, Yt, list(d.index), Wt)
         return g
 
-    report = {'args': vars(args), 'traits': TRAITS, 'z_columns': TRAIT_COLS, 'z_train_mean': z_mean.tolist(),
+    report = {'args': vars(args), 'traits': TRAITS, 'z_columns': z_cols, 'z_train_mean': z_mean.tolist(),
               'z_train_sd': z_sd_np.tolist(),
               'head': f'linear L{HEAD_LAYER} mean wd=10, refit on each training set (adjusted target)',
               'residual_norm_median': float(np.median(norms)), 'sanity_cos_min': float(min(sanity))}
