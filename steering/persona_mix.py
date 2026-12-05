@@ -47,7 +47,10 @@ Protocols:
 
 Metrics per label: essay-level Pearson, within-article Pearson (prediction and label both
 centred on their article's mean — undefined for one prediction per article, so it
-isolates the personalisation) and MAE.
+isolates the personalisation) and MAE — each also reader-weighted (``_rw``: every reader
+counts the same, not every essay; 10 of the 73 train readers wrote 61% of the essays).
+``--weight reader`` uses those weights in the training loss, the ridge controls and the
+epoch selection too.
 
     python -m steering.persona_mix --model-path ~/wassa_Luka/models/Llama-3.1-8B-Instruct --key 10
     python -m steering.persona_mix --model-path ... --key 10 --protocol cv --variants offset,person,both,offset_both
@@ -109,18 +112,39 @@ def load_z(raw_dir: Path, train_persons) -> tuple[pd.DataFrame, pd.Series]:
     return (Z - mean).rename(columns=dict(zip(TRAIT_COLS, TRAITS))), mean
 
 
+def reader_weights(df: pd.DataFrame) -> np.ndarray:
+    """1 / (the reader's essays in ``df``), scaled to mean 1: every reader counts the same.
+    Essays per reader are very skewed (median 3, max 79; 10 readers hold 61% of the train
+    essays), so unweighted losses and metrics are mostly about those 10 people."""
+    w = 1.0 / df.groupby('person').person.transform('size').to_numpy(float)
+    return w / w.mean()
+
+
+def wpearson(a, b, w) -> float:
+    a, b = a - np.average(a, weights=w), b - np.average(b, weights=w)
+    den = np.sqrt(np.average(a * a, weights=w) * np.average(b * b, weights=w))
+    return float(np.average(a * b, weights=w) / den) if den > 1e-12 else float('nan')
+
+
 def metrics(df: pd.DataFrame, pred: np.ndarray, groups=None) -> dict:
     """``groups``: what "within" centres on (default the article; pooled reader-CV
-    predictions use article × fold, since each fold has its own head)."""
+    predictions use article × fold, since each fold has its own head). ``r`` / ``r_within``
+    weight every essay the same, ``r_rw`` / ``r_within_rw`` every reader (``reader_weights``)."""
     out, g = {}, (df.article_key.to_numpy() if groups is None else groups)
+    w = reader_weights(df)
+    wmean = lambda v: (pd.Series(v * w).groupby(g).transform('sum') / pd.Series(w).groupby(g).transform('sum')).to_numpy()
     for j, lab in enumerate(LABELS):
         y, p = df[lab].to_numpy(float), pred[:, j]
         yc = y - pd.Series(y).groupby(g).transform('mean').to_numpy()
         pc = p - pd.Series(p).groupby(g).transform('mean').to_numpy()
+        ycw, pcw = y - wmean(y), p - wmean(p)
         out[lab] = {'r': pearson(p, y),
                     'r_within': pearson(pc, yc) if pc.std() > 1e-6 else float('nan'),
+                    'r_rw': wpearson(p, y, w),
+                    'r_within_rw': wpearson(pcw, ycw, w) if pcw.std() > 1e-6 else float('nan'),
                     'mae': float(np.abs(p - y).mean())}
     out['r_avg'] = float(np.mean([out[l]['r'] for l in LABELS]))
+    out['r_rw_avg'] = float(np.mean([out[l]['r_rw'] for l in LABELS]))
     return out
 
 
@@ -130,10 +154,11 @@ def quad(Z: np.ndarray) -> np.ndarray:
     return np.c_[Z, Z ** 2, np.stack(cross, 1)]
 
 
-def ridge_fit(X, y, lam=1.0):
+def ridge_fit(X, y, lam=1.0, w=None):
     X = np.c_[np.ones(len(X)), X]
     R = lam * np.eye(X.shape[1]); R[0, 0] = 0  # no shrinkage on the intercept
-    return np.linalg.solve(X.T @ X + R, X.T @ y)
+    Xw = X if w is None else X * w[:, None]
+    return np.linalg.solve(Xw.T @ X + R, Xw.T @ y)
 
 
 def fit_head(cfg, store, essays):
@@ -227,9 +252,9 @@ def forward(mixer: Mixer, art: str, Z: torch.Tensor, P: Params) -> torch.Tensor:
 
 @torch.no_grad()
 def predict(mixer, groups, df, P) -> np.ndarray:
-    """Predictions in the row order of ``df``; ``groups[art] = (Z, Y, rows)``."""
+    """Predictions in the row order of ``df``; ``groups[art] = (Z, Y, rows, weights)``."""
     out = {}
-    for art, (Z, _, rows) in groups.items():
+    for art, (Z, _, rows, _) in groups.items():
         out.update(zip(rows, forward(mixer, art, Z, P).float().cpu().numpy()))
     return np.stack([out[i] for i in df.index])
 
@@ -237,7 +262,9 @@ def predict(mixer, groups, df, P) -> np.ndarray:
 def train(name, mixer, groups, y_sd, args, log, val=None, w0=None, z_sd=None):
     """Adam on the variant's parameters, one step per article. ``val = (df, groups)`` keeps
     the epoch with the best val r; without it the last epoch is returned. ``w0``: the fixed
-    ridge offset, used by the ON_RIDGE variants; ``z_sd``: the tanh scale."""
+    ridge offset, used by the ON_RIDGE variants; ``z_sd``: the tanh scale. Each essay's squared
+    error is multiplied by its weight in ``groups`` (all 1, or ``reader_weights``)."""
+    sel = 'r_rw_avg' if args.weight == 'reader' else 'r_avg'
     P = Params(name, mixer.llm.device, z_sd)
     if name in ON_RIDGE:
         P.w0 = torch.tensor(w0, dtype=torch.float32, device=mixer.llm.device)
@@ -247,12 +274,13 @@ def train(name, mixer, groups, y_sd, args, log, val=None, w0=None, z_sd=None):
     for ep in range(1, args.epochs + 1):
         t0, loss_sum = time.time(), 0.0
         for art in rng.permutation(arts):
-            Z, Y = groups[art][:2]
+            Z, Y, _, Wt = groups[art]
             opt.zero_grad()
             step = args.chunk if P.use_a else len(Z)  # without α the article runs once
             for s in range(0, len(Z), step):  # gradient accumulation over readers
                 p = forward(mixer, art, Z[s:s + step], P)
-                loss = (((p - Y[s:s + step]) / y_sd) ** 2).mean() * len(p) / len(Z)
+                se = (((p - Y[s:s + step]) / y_sd) ** 2).mean(1)
+                loss = (se * Wt[s:s + step]).sum() / len(Z)
                 loss.backward()
                 loss_sum += loss.item()
             opt.step()
@@ -263,21 +291,22 @@ def train(name, mixer, groups, y_sd, args, log, val=None, w0=None, z_sd=None):
             row['val'] = m
             msg += (f'  val r emp {m["empathy"]["r"]:.3f} dis {m["distress"]["r"]:.3f} '
                     f'(within {m["empathy"]["r_within"]:.3f} / {m["distress"]["r_within"]:.3f})')
-            if best is None or m['r_avg'] > best[0]['val']['r_avg']:
+            if best is None or m[sel] > best[0]['val'][sel]:
                 best = (row, P.clone())
         log(f'{msg}  b {np.round(row["b"], 2).tolist()} α {np.round(row["alpha"], 2).tolist()}  {row["seconds"]}s')
         hist.append(row)
     return (best if best else (row, P.clone())), hist
 
 
-def controls(mixer, groups_tr, tr, Zdf, lam):
-    """Fixed controls fit on ``tr``: ({name: fn(groups, df) -> pred}, ridge offset W [6, 2])."""
+def controls(mixer, groups_tr, tr, Zdf, lam, w=None):
+    """Fixed controls fit on ``tr``: ({name: fn(groups, df) -> pred}, ridge offset W [6, 2]).
+    ``w``: essay weights for the ridge fits (``reader_weights``), None = unweighted."""
     zero = Params('offset', mixer.llm.device)  # w = 0: the unsteered baseline
     base = lambda g, df: predict(mixer, g, df, zero)
     Zof = lambda df: Zdf.reindex(df.person).fillna(0.0).to_numpy()
     res_tr = tr[LABELS].to_numpy(float) - base(groups_tr, tr)
-    W = ridge_fit(Zof(tr), res_tr, lam=1.0)
-    Wq = ridge_fit(quad(Zof(tr)), res_tr, lam=10.0)
+    W = ridge_fit(Zof(tr), res_tr, lam=1.0, w=w)
+    Wq = ridge_fit(quad(Zof(tr)), res_tr, lam=10.0, w=w)
     resid = pd.DataFrame(res_tr, index=tr.person.to_numpy(), columns=LABELS)
     g = resid.groupby(level=0)
     pb = g.sum() / (g.size().to_numpy()[:, None] + lam)
@@ -287,10 +316,11 @@ def controls(mixer, groups_tr, tr, Zdf, lam):
             'person_b': lambda gr, df: base(gr, df) + pb.reindex(df.person).fillna(0.0).to_numpy()}, W
 
 
-def table(log, title, cols, rows):
-    """rows: [(name, {col: metrics})]"""
-    f = lambda m, l: (f'{m[l]["r"]:.3f} ({m[l]["r_within"]:+.2f})').replace('(+nan)', '(  —  )').replace('(nan)', '(  —  )')
-    log(f'\n== {title}: essay-level r (within-article r)')
+def table(log, title, cols, rows, sfx=''):
+    """rows: [(name, {col: metrics})]; ``sfx='_rw'`` shows the reader-weighted metrics."""
+    f = lambda m, l: (f'{m[l]["r" + sfx]:.3f} ({m[l]["r_within" + sfx]:+.2f})').replace('(+nan)', '(  —  )').replace('(nan)', '(  —  )')
+    what = 'every reader weighted the same' if sfx else 'every essay weighted the same'
+    log(f'\n== {title}: r (within-article r), {what}')
     log(f'{"":12s} | ' + ' | '.join(f'{c + " emp":>14s} {c + " dis":>14s}' for c in cols))
     for name, r in rows:
         log(f'{name:12s} | ' + ' | '.join(f'{f(r[c], "empathy"):>14s} {f(r[c], "distress"):>14s}' for c in cols))
@@ -311,6 +341,8 @@ def main():
     ap.add_argument('--chunk', type=int, default=4, help='readers per forward pass')
     ap.add_argument('--no-ckpt', action='store_true', help='no gradient checkpointing (more memory)')
     ap.add_argument('--max-train-articles', type=int, default=0, help='smoke test: use only this many')
+    ap.add_argument('--weight', default='essay', choices=['essay', 'reader'],
+                    help='loss / ridge controls / epoch selection: every essay or every reader counts the same')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--out', default='steering/results/persona_mix')
     args = ap.parse_args()
@@ -330,7 +362,9 @@ def main():
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = out_dir / f'{args.protocol}_key{args.key}_{time.strftime("%Y%m%d-%H%M%S")}'
+    rw = args.weight == 'reader'
+    stem = out_dir / f'{args.protocol}_key{args.key}{"_rw" if rw else ""}_{time.strftime("%Y%m%d-%H%M%S")}'
+    wts = lambda df: reader_weights(df) if rw else None  # for the ridge controls
     log_lines = []
 
     def log(s):
@@ -369,11 +403,14 @@ def main():
     z_sd = torch.tensor(z_sd_np, dtype=torch.float32, device=dev)
 
     def group(df):
+        """{article: (Z, Y, rows, essay weights)}; the weights are computed over all of ``df``."""
+        w_all = pd.Series(reader_weights(df) if rw else np.ones(len(df)), index=df.index)
         g = {}
         for art, d in df.groupby('article_key'):
             Zt = torch.tensor(Zdf.reindex(d.person).fillna(0.0).to_numpy(), dtype=torch.float32, device=dev)
             Yt = torch.tensor(d[LABELS].to_numpy(float), dtype=torch.float32, device=dev)
-            g[art] = (Zt, Yt, list(d.index))
+            Wt = torch.tensor(w_all[d.index].to_numpy(), dtype=torch.float32, device=dev)
+            g[art] = (Zt, Yt, list(d.index), Wt)
         return g
 
     report = {'args': vars(args), 'traits': TRAITS, 'z_columns': TRAIT_COLS, 'z_train_mean': z_mean.tolist(),
@@ -396,7 +433,7 @@ def main():
 
         report['n'] = {'train_essays': len(tr), 'val_essays': len(val), 'test_essays': len(test),
                        'test_essays_with_z': int(has_z.sum())}
-        ctrl, W = controls(mixer, G['tr'], tr, Zdf, lam)
+        ctrl, W = controls(mixer, G['tr'], tr, Zdf, lam, wts(tr))
         report['controls'] = {n: score(fn) for n, fn in ctrl.items()}
         report['variants'] = {}
         for name in variants:
@@ -405,7 +442,9 @@ def main():
                                         'best_epoch': row['epoch'], **P.snapshot(), 'history': hist}
             save()
         rows = list(report['controls'].items()) + list(report['variants'].items())
-        table(log, f'holdout, key {args.key} — val: known readers, new articles; test: new readers', ['val', 'test', 'test_with_z'], rows)
+        for sfx in ('', '_rw'):
+            table(log, f'holdout, key {args.key} — val: known readers, new articles; test: new readers',
+                  ['val', 'test', 'test_with_z'], rows, sfx)
 
     else:  # CV over the non-test train essays, grouped by article (cv) or by reader (reader_cv)
         unit = 'article_key' if args.protocol == 'cv' else 'person'
@@ -424,7 +463,7 @@ def main():
             mixer = Mixer(llm, fit_head(cfg, store, ftr), V, args.key, prefixes, not args.no_ckpt)
             gtr, gte = group(ftr), group(fte)
             y_sd = torch.tensor(ftr[LABELS].std().to_numpy(), dtype=torch.float32, device=dev)
-            fns, W = controls(mixer, gtr, ftr, Zdf, lam)
+            fns, W = controls(mixer, gtr, ftr, Zdf, lam, wts(ftr))
             for name in variants:
                 (_, P), _ = train(name, mixer, gtr, y_sd, args, log, w0=W, z_sd=z_sd)
                 fns[name] = lambda g, df, P=P: predict(mixer, g, df, P)
@@ -438,22 +477,25 @@ def main():
                                 'per_fold': per_fold[n], 'params': params.get(n)} for n in oof}
             save()
         report['n'] = {'essays': len(train_all), 'articles': int(len(arts)), 'readers': int(train_all.person.nunique()),
-                       'grouped_by': what, 'folds': args.folds, 'epochs': args.epochs}
+                       'grouped_by': what, 'folds': args.folds, 'epochs': args.epochs, 'weight': args.weight}
         rows = [(n, {'pooled': report['cv'][n]['pooled']}) for n in oof]
         setting = 'known readers, new articles' if what == 'article' else 'new readers, known articles'
-        table(log, f'{args.folds}-fold {what} CV, key {args.key}, {len(train_all)} essays — {setting}', ['pooled'], rows)
-        log('per-fold essay r / within-article r (mean ± sd over folds):')
+        for sfx in ('', '_rw'):
+            table(log, f'{args.folds}-fold {what} CV, key {args.key}, {len(train_all)} essays, trained with '
+                  f'{args.weight} weights — {setting}', ['pooled'], rows, sfx)
+        sfx = '_rw' if rw else ''
+        log(f'per-fold r{sfx} / within-article r{sfx} (mean ± sd over folds):')
         for n in oof:
             for lab in LABELS:
-                v = [m[lab]['r'] for m in per_fold[n]]
-                w = [m[lab]['r_within'] for m in per_fold[n]]
+                v = [m[lab]['r' + sfx] for m in per_fold[n]]
+                w = [m[lab]['r_within' + sfx] for m in per_fold[n]]
                 log(f'  {n:15s} {lab:8s} {np.mean(v):.3f} ± {np.std(v):.3f} / {np.mean(w):+.3f} ± {np.std(w):.3f}')
         for ref in ('offset_z', 'offset_quad'):
-            log(f'per-fold difference to {ref} (essay r / within-article r; folds with a gain):')
+            log(f'per-fold difference to {ref} (r{sfx} / within-article r{sfx}; folds with a gain):')
             report[f'vs_{ref}'] = {}
             for n in variants:
                 for lab in LABELS:
-                    for m in ('r', 'r_within'):
+                    for m in ('r' + sfx, 'r_within' + sfx):
                         d = [x[lab][m] - y[lab][m] for x, y in zip(per_fold[n], per_fold[ref])]
                         report[f'vs_{ref}'].setdefault(n, {}).setdefault(lab, {})[m] = d
                         log(f'  {n:15s} {lab:8s} {m:8s} {np.mean(d):+.3f}  ({sum(v > 0 for v in d)}/{len(d)})  '
