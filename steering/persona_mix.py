@@ -19,11 +19,18 @@ that reader's own empathy and distress. ``Vᵢ`` are our Steer2Adapt vectors (un
                   person / both on top of the *fixed* offset_z offset (below): only the
                   steering is trained, so the difference to offset_z isolates what steering
                   adds beyond the best plain offset
+    tanh_both     cᵢ = bᵢ + αᵢ·sᵢ·tanh(Zᵢ/sᵢ)  extreme scores capped (sᵢ = sd of Zᵢ over the
+                  train readers: linear for typical readers, saturating beyond ~1 sd)
+    gate_both     cᵢ = bᵢ + gᵢ(Z)·αᵢ·Zᵢ,  g(Z) = sigmoid(u₀ + Z·U), U [5, 5] — the reader's
+                  whole profile decides per trait how much their own score is trusted
+    ridge_tanh_both, ridge_gate_both   the same on top of the fixed offset_z offset
 
 Fixed controls (no gradient training): ``base`` (the frozen baseline: one prediction per
-article), ``offset_z`` (ridge of the residual on Z — the closed-form version of ``offset``)
-and ``person_b`` (the reader's mean residual on the training essays, shrunk; needs the
-reader in training — a reference for known readers, 0 for new ones).
+article), ``offset_z`` (ridge of the residual on Z — the closed-form version of ``offset``),
+``offset_quad`` (the same on Z, Z² and the pairwise products — a nonlinear f(Z) with no
+steering, the fair control for the tanh / gate forms) and ``person_b`` (the reader's mean
+residual on the training essays, shrunk; needs the reader in training — a reference for
+known readers, 0 for new ones).
 
 Protocols:
     holdout   the baseline's split (75 train / 10 val / 14 test articles). Val readers are
@@ -34,6 +41,9 @@ Protocols:
               is refit on the training folds and every method is trained there for a fixed
               number of epochs (no selection); out-of-fold predictions of all ~860 essays
               are pooled. Readers are known, articles are new.
+    reader_cv same, grouped by reader: the held-out readers never appear in training (their
+              articles do, read by others). Any f(Z) that only identifies known readers stops
+              helping here; within-article r is the number that isolates the person part.
 
 Metrics per label: essay-level Pearson, within-article Pearson (prediction and label both
 centred on their article's mean — undefined for one prediction per article, so it
@@ -68,13 +78,16 @@ from .steered import SteeredLlama
 TRAIT_COLS = ['personality_openess', 'personality_conscientiousness', 'personality_extraversion',
               'personality_agreeableness', 'personality_stability']
 PER_FILES = {'train': 'track4_train.csv', 'test': 'test/test_data_with_labels/goldstandard_PER.csv'}
-# (b, α, trained output offset)
-VARIANTS = {'shared': (True, False, False), 'person': (False, True, False), 'both': (True, True, False),
-            'offset': (False, False, True), 'offset_both': (True, True, True),
-            'ridge_person': (False, True, False), 'ridge_both': (True, True, False)}
+# (b, α, trained output offset, form of the person term: lin α·Z | tanh α·s·tanh(Z/s) | gate g(Z)·α·Z)
+VARIANTS = {'shared': (True, False, False, 'lin'), 'person': (False, True, False, 'lin'),
+            'both': (True, True, False, 'lin'), 'offset': (False, False, True, 'lin'),
+            'offset_both': (True, True, True, 'lin'),
+            'ridge_person': (False, True, False, 'lin'), 'ridge_both': (True, True, False, 'lin'),
+            'tanh_both': (True, True, False, 'tanh'), 'gate_both': (True, True, False, 'gate'),
+            'ridge_tanh_both': (True, True, False, 'tanh'), 'ridge_gate_both': (True, True, False, 'gate')}
 # on top of the *fixed* closed-form offset of the offset_z control: only the steering is
 # trained, so the difference to offset_z is exactly what steering adds beyond that offset
-ON_RIDGE = {'ridge_person', 'ridge_both'}
+ON_RIDGE = {'ridge_person', 'ridge_both', 'ridge_tanh_both', 'ridge_gate_both'}
 HEAD_LAYER = 16
 
 
@@ -96,8 +109,10 @@ def load_z(raw_dir: Path, train_persons) -> tuple[pd.DataFrame, pd.Series]:
     return (Z - mean).rename(columns=dict(zip(TRAIT_COLS, TRAITS))), mean
 
 
-def metrics(df: pd.DataFrame, pred: np.ndarray) -> dict:
-    out, g = {}, df.article_key.to_numpy()
+def metrics(df: pd.DataFrame, pred: np.ndarray, groups=None) -> dict:
+    """``groups``: what "within" centres on (default the article; pooled reader-CV
+    predictions use article × fold, since each fold has its own head)."""
+    out, g = {}, (df.article_key.to_numpy() if groups is None else groups)
     for j, lab in enumerate(LABELS):
         y, p = df[lab].to_numpy(float), pred[:, j]
         yc = y - pd.Series(y).groupby(g).transform('mean').to_numpy()
@@ -107,6 +122,12 @@ def metrics(df: pd.DataFrame, pred: np.ndarray) -> dict:
                     'mae': float(np.abs(p - y).mean())}
     out['r_avg'] = float(np.mean([out[l]['r'] for l in LABELS]))
     return out
+
+
+def quad(Z: np.ndarray) -> np.ndarray:
+    """Z, Z² and the pairwise products: [n, 5] -> [n, 20]."""
+    cross = [Z[:, i] * Z[:, j] for i in range(5) for j in range(i + 1, 5)]
+    return np.c_[Z, Z ** 2, np.stack(cross, 1)]
 
 
 def ridge_fit(X, y, lam=1.0):
@@ -147,24 +168,45 @@ class Mixer:
 
 
 class Params:
-    def __init__(self, name, dev):
-        self.use_b, self.use_a, self.use_w = VARIANTS[name]
+    def __init__(self, name, dev, z_sd=None):
+        self.use_b, self.use_a, self.use_w, self.form = VARIANTS[name]
         self.b = torch.zeros(5, device=dev, requires_grad=self.use_b)
         self.a = torch.zeros(5, device=dev, requires_grad=self.use_a)
         self.w = torch.zeros(6, 2, device=dev, requires_grad=self.use_w)  # [1, Z] -> offset
+        gate = self.form == 'gate'  # g = sigmoid(u0 + Z U) starts at 0.5 for everyone
+        self.U = torch.zeros(5, 5, device=dev, requires_grad=gate)
+        self.u0 = torch.zeros(5, device=dev, requires_grad=gate)
+        self.z_sd = z_sd  # [5] tensor, tanh scale
         self.w0 = None  # fixed offset (ON_RIDGE variants), not trained
 
     def trained(self):
-        return [p for p, u in ((self.b, self.use_b), (self.a, self.use_a), (self.w, self.use_w)) if u]
+        g = self.form == 'gate'
+        return [p for p, u in ((self.b, self.use_b), (self.a, self.use_a), (self.w, self.use_w),
+                               (self.U, g), (self.u0, g)) if u]
+
+    def person_term(self, Z: torch.Tensor) -> torch.Tensor:
+        """[n, 5] -> what α multiplies."""
+        if self.form == 'tanh':
+            return self.z_sd * torch.tanh(Z / self.z_sd)
+        if self.form == 'gate':
+            return self.gate(Z) * Z
+        return Z
+
+    def gate(self, Z: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.u0 + Z @ self.U)
 
     def snapshot(self):
-        return {'b': self.b.tolist(), 'alpha': self.a.tolist(), 'offset': self.w.tolist()}
+        s = {'b': self.b.tolist(), 'alpha': self.a.tolist(), 'offset': self.w.tolist()}
+        if self.form == 'gate':
+            s.update(gate_U=self.U.tolist(), gate_u0=self.u0.tolist())
+        return s
 
     def clone(self):
         c = object.__new__(Params)
-        c.use_b, c.use_a, c.use_w = self.use_b, self.use_a, self.use_w
-        c.b, c.a, c.w = self.b.detach().clone(), self.a.detach().clone(), self.w.detach().clone()
-        c.w0 = self.w0
+        c.use_b, c.use_a, c.use_w, c.form = self.use_b, self.use_a, self.use_w, self.form
+        for k in ('b', 'a', 'w', 'U', 'u0'):
+            setattr(c, k, getattr(self, k).detach().clone())
+        c.w0, c.z_sd = self.w0, self.z_sd
         return c
 
 
@@ -172,7 +214,7 @@ def forward(mixer: Mixer, art: str, Z: torch.Tensor, P: Params) -> torch.Tensor:
     """[n, 5] reader traits -> [n, 2] predictions for the readers of ``art``."""
     n = len(Z)
     if P.use_a:
-        p = mixer.steer(art, P.a * Z + (P.b if P.use_b else 0))
+        p = mixer.steer(art, P.a * P.person_term(Z) + (P.b if P.use_b else 0))
     elif P.use_b:  # every reader gets the same steering: run the article once
         p = mixer.steer(art, P.b[None]).expand(n, -1)
     else:
@@ -192,11 +234,11 @@ def predict(mixer, groups, df, P) -> np.ndarray:
     return np.stack([out[i] for i in df.index])
 
 
-def train(name, mixer, groups, y_sd, args, log, val=None, w0=None):
+def train(name, mixer, groups, y_sd, args, log, val=None, w0=None, z_sd=None):
     """Adam on the variant's parameters, one step per article. ``val = (df, groups)`` keeps
     the epoch with the best val r; without it the last epoch is returned. ``w0``: the fixed
-    ridge offset, used by the ON_RIDGE variants."""
-    P = Params(name, mixer.llm.device)
+    ridge offset, used by the ON_RIDGE variants; ``z_sd``: the tanh scale."""
+    P = Params(name, mixer.llm.device, z_sd)
     if name in ON_RIDGE:
         P.w0 = torch.tensor(w0, dtype=torch.float32, device=mixer.llm.device)
     opt = torch.optim.Adam(P.trained(), lr=args.lr)
@@ -235,11 +277,13 @@ def controls(mixer, groups_tr, tr, Zdf, lam):
     Zof = lambda df: Zdf.reindex(df.person).fillna(0.0).to_numpy()
     res_tr = tr[LABELS].to_numpy(float) - base(groups_tr, tr)
     W = ridge_fit(Zof(tr), res_tr, lam=1.0)
+    Wq = ridge_fit(quad(Zof(tr)), res_tr, lam=10.0)
     resid = pd.DataFrame(res_tr, index=tr.person.to_numpy(), columns=LABELS)
     g = resid.groupby(level=0)
     pb = g.sum() / (g.size().to_numpy()[:, None] + lam)
     return {'base': base,
             'offset_z': lambda gr, df: base(gr, df) + np.c_[np.ones(len(df)), Zof(df)] @ W,
+            'offset_quad': lambda gr, df: base(gr, df) + np.c_[np.ones(len(df)), quad(Zof(df))] @ Wq,
             'person_b': lambda gr, df: base(gr, df) + pb.reindex(df.person).fillna(0.0).to_numpy()}, W
 
 
@@ -259,7 +303,7 @@ def main():
     ap.add_argument('--vectors', default='steering/vectors')
     ap.add_argument('--method', default='pca_center', choices=['pca_center', 'diffmean'])
     ap.add_argument('--key', type=int, default=10, help='repeng layer key to steer at (< 15)')
-    ap.add_argument('--protocol', default='holdout', choices=['holdout', 'cv'])
+    ap.add_argument('--protocol', default='holdout', choices=['holdout', 'cv', 'reader_cv'])
     ap.add_argument('--folds', type=int, default=5, help='cv only')
     ap.add_argument('--variants', default='shared,person,both,offset,offset_both')
     ap.add_argument('--epochs', type=int, default=10)
@@ -282,6 +326,7 @@ def main():
         keep = sorted(train_all.article_key.unique())[:args.max_train_articles]
         tr, train_all = tr[tr.article_key.isin(keep)], train_all[train_all.article_key.isin(keep)]
     Zdf, z_mean = load_z(Path(cfg['data']['raw_dir']), train_all.person.unique())
+    z_sd_np = Zdf.loc[Zdf.index.intersection(list(train_all.person.unique()))].std().to_numpy()
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -321,6 +366,7 @@ def main():
         f'residual norm median {np.median(norms):.1f}; sanity cos min {min(sanity):.5f}')
 
     dev = llm.device
+    z_sd = torch.tensor(z_sd_np, dtype=torch.float32, device=dev)
 
     def group(df):
         g = {}
@@ -331,6 +377,7 @@ def main():
         return g
 
     report = {'args': vars(args), 'traits': TRAITS, 'z_columns': TRAIT_COLS, 'z_train_mean': z_mean.tolist(),
+              'z_train_sd': z_sd_np.tolist(),
               'head': f'linear L{HEAD_LAYER} mean wd=10, refit on each training set (adjusted target)',
               'residual_norm_median': float(np.median(norms)), 'sanity_cos_min': float(min(sanity))}
 
@@ -353,57 +400,64 @@ def main():
         report['controls'] = {n: score(fn) for n, fn in ctrl.items()}
         report['variants'] = {}
         for name in variants:
-            (row, P), hist = train(name, mixer, G['tr'], y_sd, args, log, val=(val, G['val']), w0=W)
+            (row, P), hist = train(name, mixer, G['tr'], y_sd, args, log, val=(val, G['val']), w0=W, z_sd=z_sd)
             report['variants'][name] = {**score(lambda g, df: predict(mixer, g, df, P)),
                                         'best_epoch': row['epoch'], **P.snapshot(), 'history': hist}
             save()
         rows = list(report['controls'].items()) + list(report['variants'].items())
         table(log, f'holdout, key {args.key} — val: known readers, new articles; test: new readers', ['val', 'test', 'test_with_z'], rows)
 
-    else:  # article-grouped CV over the non-test train articles
+    else:  # CV over the non-test train essays, grouped by article (cv) or by reader (reader_cv)
+        unit = 'article_key' if args.protocol == 'cv' else 'person'
+        what = 'article' if args.protocol == 'cv' else 'reader'
         arts = np.array(sorted(train_all.article_key.unique()))
-        fold_of = dict(zip(np.random.default_rng(args.seed).permutation(arts), np.arange(len(arts)) % args.folds))
-        fold = train_all.article_key.map(fold_of).to_numpy()
-        oof = {n: np.full((len(train_all), 2), np.nan) for n in ['base', 'offset_z', 'person_b'] + variants}
+        units = np.array(sorted(train_all[unit].unique()))
+        fold_of = dict(zip(np.random.default_rng(args.seed).permutation(units), np.arange(len(units)) % args.folds))
+        fold = train_all[unit].map(fold_of).to_numpy()
+        oof = {n: np.full((len(train_all), 2), np.nan) for n in ['base', 'offset_z', 'offset_quad', 'person_b'] + variants}
         per_fold, params = {n: [] for n in oof}, {n: [] for n in variants}
         pos = pd.Series(np.arange(len(train_all)), index=train_all.index)
         for f in range(args.folds):
             ftr, fte = train_all[fold != f], train_all[fold == f]
-            log(f'-- fold {f + 1}/{args.folds}: train {ftr.article_key.nunique()} articles / {len(ftr)} essays, '
-                f'held out {fte.article_key.nunique()} / {len(fte)}')
+            log(f'-- fold {f + 1}/{args.folds}: train {ftr[unit].nunique()} {what}s / {len(ftr)} essays, '
+                f'held out {fte[unit].nunique()} / {len(fte)}')
             mixer = Mixer(llm, fit_head(cfg, store, ftr), V, args.key, prefixes, not args.no_ckpt)
             gtr, gte = group(ftr), group(fte)
             y_sd = torch.tensor(ftr[LABELS].std().to_numpy(), dtype=torch.float32, device=dev)
             fns, W = controls(mixer, gtr, ftr, Zdf, lam)
             for name in variants:
-                (_, P), _ = train(name, mixer, gtr, y_sd, args, log, w0=W)
+                (_, P), _ = train(name, mixer, gtr, y_sd, args, log, w0=W, z_sd=z_sd)
                 fns[name] = lambda g, df, P=P: predict(mixer, g, df, P)
                 params[name].append(P.snapshot())
             for name, fn in fns.items():
                 p = fn(gte, fte)
                 oof[name][pos[fte.index].to_numpy()] = p
                 per_fold[name].append(metrics(fte, p))
-            report['cv'] = {n: {'pooled': metrics(train_all, np.nan_to_num(oof[n])) if f == args.folds - 1 else None,
+            gkey = train_all.article_key.to_numpy() + '|' + fold.astype(str)
+            report['cv'] = {n: {'pooled': metrics(train_all, np.nan_to_num(oof[n]), gkey) if f == args.folds - 1 else None,
                                 'per_fold': per_fold[n], 'params': params.get(n)} for n in oof}
             save()
-        report['n'] = {'essays': len(train_all), 'articles': int(len(arts)), 'folds': args.folds, 'epochs': args.epochs}
+        report['n'] = {'essays': len(train_all), 'articles': int(len(arts)), 'readers': int(train_all.person.nunique()),
+                       'grouped_by': what, 'folds': args.folds, 'epochs': args.epochs}
         rows = [(n, {'pooled': report['cv'][n]['pooled']}) for n in oof]
-        table(log, f'{args.folds}-fold article CV, key {args.key}, {len(train_all)} essays — known readers, new articles',
-              ['pooled'], rows)
-        log('per-fold essay r (mean ± sd over folds):')
+        setting = 'known readers, new articles' if what == 'article' else 'new readers, known articles'
+        table(log, f'{args.folds}-fold {what} CV, key {args.key}, {len(train_all)} essays — {setting}', ['pooled'], rows)
+        log('per-fold essay r / within-article r (mean ± sd over folds):')
         for n in oof:
             for lab in LABELS:
                 v = [m[lab]['r'] for m in per_fold[n]]
-                log(f'  {n:12s} {lab:8s} {np.mean(v):.3f} ± {np.std(v):.3f}')
-        log('per-fold difference to offset_z (essay r / within-article r; folds with a gain):')
-        report['vs_offset_z'] = {}
-        for n in variants:
-            for lab in LABELS:
-                for m in ('r', 'r_within'):
-                    d = [x[lab][m] - y[lab][m] for x, y in zip(per_fold[n], per_fold['offset_z'])]
-                    report['vs_offset_z'].setdefault(n, {}).setdefault(lab, {})[m] = d
-                    log(f'  {n:12s} {lab:8s} {m:8s} {np.mean(d):+.3f}  ({sum(v > 0 for v in d)}/{len(d)})  '
-                        f'{np.round(d, 3).tolist()}')
+                w = [m[lab]['r_within'] for m in per_fold[n]]
+                log(f'  {n:15s} {lab:8s} {np.mean(v):.3f} ± {np.std(v):.3f} / {np.mean(w):+.3f} ± {np.std(w):.3f}')
+        for ref in ('offset_z', 'offset_quad'):
+            log(f'per-fold difference to {ref} (essay r / within-article r; folds with a gain):')
+            report[f'vs_{ref}'] = {}
+            for n in variants:
+                for lab in LABELS:
+                    for m in ('r', 'r_within'):
+                        d = [x[lab][m] - y[lab][m] for x, y in zip(per_fold[n], per_fold[ref])]
+                        report[f'vs_{ref}'].setdefault(n, {}).setdefault(lab, {})[m] = d
+                        log(f'  {n:15s} {lab:8s} {m:8s} {np.mean(d):+.3f}  ({sum(v > 0 for v in d)}/{len(d)})  '
+                            f'{np.round(d, 3).tolist()}')
     save()
     print(f'wrote {stem}.json')
 
