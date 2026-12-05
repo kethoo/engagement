@@ -150,9 +150,9 @@ def _bootstrap_ci(pred, essays, targets, n, seed, level=0.90):
     return {k: [float(s[k].quantile(lo)), float(s[k].quantile(hi))] for k in s}
 
 
-def holdout(cfg, essays, views) -> tuple[dict, pd.DataFrame, list]:
-    d, ev = cfg['data'], cfg['eval']
-    kind, lam = cfg['targets']['kind'], cfg['targets']['person_ridge']
+def holdout_split(cfg, essays) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, set]:
+    """Essays of the holdout protocol: ``(tr, val, test, train, val_arts)``; ``train`` = tr + val."""
+    d = cfg['data']
     train, test = essays[essays.split == 'train'], essays[essays.split == 'test']
     test_arts = set(test.article_key)
     # val is always drawn from the non-test train articles, so the exclude/keep variants
@@ -164,6 +164,13 @@ def holdout(cfg, essays, views) -> tuple[dict, pd.DataFrame, list]:
     val, tr = train[train.article_key.isin(val_arts)], train[~train.article_key.isin(val_arts)]
     print(f'holdout: train {tr.article_key.nunique()} articles / {len(tr)} essays, '
           f'val {len(val_arts)} / {len(val)}, test {test.article_key.nunique()} / {len(test)}')
+    return tr, val, test, train, val_arts
+
+
+def holdout(cfg, essays, views) -> tuple[dict, pd.DataFrame, list]:
+    ev = cfg['eval']
+    kind, lam = cfg['targets']['kind'], cfg['targets']['person_ridge']
+    tr, val, test, train, val_arts = holdout_split(cfg, essays)
 
     T_tr, b = _train_targets(tr, kind, lam)
     T_val = article_targets(val, kind if kind == 'raw_mean' else 'adjusted', b=b)

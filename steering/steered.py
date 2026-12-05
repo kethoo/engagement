@@ -11,6 +11,7 @@ mean-pooled). With ``vec = 0``, ``suffix(prefix(ids))`` is the unsteered forward
 from __future__ import annotations
 
 import torch
+import torch.utils.checkpoint
 from transformers import AutoModel, AutoTokenizer
 from transformers.masking_utils import create_causal_mask
 
@@ -32,10 +33,13 @@ class SteeredLlama:
                                   past_key_values=None, position_ids=pos)
         return dict(attention_mask=mask, position_ids=pos, position_embeddings=self.model.rotary_emb(x, position_ids=pos))
 
-    def _run(self, x, layers):
+    def _run(self, x, layers, ckpt: bool = False):
         ctx = self._ctx(x)
         for layer in layers:
-            x = layer(x, **ctx)
+            if ckpt and torch.is_grad_enabled():  # recompute in backward: memory of one block
+                x = torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=False, **ctx)
+            else:
+                x = layer(x, **ctx)
             x = x[0] if isinstance(x, tuple) else x
         return x
 
@@ -44,8 +48,12 @@ class SteeredLlama:
         """[1, T] token ids -> [1, T, d] output of block ``key``."""
         return self._run(self.model.embed_tokens(ids), self.model.layers[: key + 1])
 
-    def suffix(self, h: torch.Tensor, key: int, end: int, vec: torch.Tensor | None = None) -> torch.Tensor:
-        """[B, T, d] block-``key`` output (+ ``vec`` [B, d]) -> [B, T, d] ``hidden_states[end]``."""
+    def suffix(self, h: torch.Tensor, key: int, end: int, vec: torch.Tensor | None = None,
+               ckpt: bool = False) -> torch.Tensor:
+        """[B, T, d] block-``key`` output (+ ``vec`` [B, d]) -> [B, T, d] ``hidden_states[end]``.
+
+        Differentiable in ``vec`` (the weights stay frozen); ``ckpt`` trades compute for memory.
+        """
         if vec is not None:
             h = h + vec[:, None, :].to(h.dtype)
-        return self._run(h, self.model.layers[key + 1: end])
+        return self._run(h, self.model.layers[key + 1: end], ckpt)
