@@ -19,7 +19,8 @@ Articles are matched by normalised title (the two projects number articles diffe
     python scripts/compare_baselines.py \
         --ours runs/baseline_article_only_linear_* runs/baseline_article_only_ridge_* \
         --luka-test ~/wassa_Luka/runs/zeroshot_test_20261118_012548 \
-        --luka-train ~/wassa_Luka/runs/zeroshot_train_20261118_012609
+        --luka-train ~/wassa_Luka/runs/zeroshot_train_20261118_012609 \
+        --micm hf_head=~/wassa-engagement-git/artefacts/runs/units/<run>   # optional, test only
 """
 
 from __future__ import annotations
@@ -88,6 +89,30 @@ def luka_preds(run_dir: Path, title_to_key: dict) -> pd.Series:
     return df.groupby('article_key').pred.mean()  # the duplicated article appears twice
 
 
+def micm_preds(run_dir: Path) -> dict[str, pd.Series]:
+    """Test predictions of a micm-nlp run (``artefacts/runs/.../<run>/``) on the 1–7 scale.
+
+    ``predictions_after_train.csv`` has one row per (test sample, label position) in the
+    model's z-scored label space and no article key. The run's ``config.yml`` names the
+    exported dataset; its test split gives the article order and ``export_info.json`` the
+    train mean / sd to undo the z-scoring. The exported labels must match the file's.
+    """
+    import yaml
+    from datasets import load_from_disk
+
+    ds = yaml.safe_load(open(run_dir / 'config.yml'))['ds']
+    root = next(p for p in run_dir.parents if p.name == 'artefacts')
+    ds_dir = root / 'datasets' / ds['category'] / ds['dirs']
+    info = json.load(open(ds_dir / 'export_info.json'))
+    test = load_from_disk(str(ds_dir))['test']
+    p = pd.read_csv(run_dir / 'predictions_after_train.csv').pivot(index='sample', columns='position')
+    if not np.allclose(p['label'].to_numpy(), np.array(test['labels']), atol=1e-4):
+        raise ValueError(f'{run_dir}: labels do not match the test split of {ds_dir}')
+    keys = pd.Index(test['article_key'], name='article_key')
+    return {lab: pd.Series(p['prediction'][i].to_numpy() * info['label_sd'][lab] + info['label_mean'][lab], index=keys)
+            for i, lab in enumerate(info['labels'])}
+
+
 def head_name(run: Path) -> str:
     return re.search(r'_(tfidf_ridge|ridge|linear|mlp)_\d{8}-\d{6}$', run.name).group(1)
 
@@ -97,6 +122,8 @@ def main():
     ap.add_argument('--ours', nargs='+', required=True, help='our run dirs (main variant)')
     ap.add_argument('--luka-test', required=True)
     ap.add_argument('--luka-train', required=True)
+    ap.add_argument('--micm', nargs='*', default=[], metavar='NAME=RUN_DIR',
+                    help='micm-nlp runs to add to the test table (they have no CV, so not to train)')
     ap.add_argument('--processed', default='data/processed')
     ap.add_argument('--person-ridge', type=float, default=1.0)
     ap.add_argument('--bootstrap', type=int, default=2000)
@@ -119,6 +146,9 @@ def main():
         h = pd.read_csv(run / 'predictions_holdout.csv').set_index('article_key')
         models_test[head_name(run)] = {l: h[l] for l in LABELS}
         cv[head_name(run)] = pd.read_csv(run / 'predictions_article_cv.csv')
+    for spec in a.micm:
+        name, run = spec.split('=', 1)
+        models_test[name] = micm_preds(Path(run).expanduser())
 
     report = {'test': {}, 'train': {}}
     for name, preds in models_test.items():
